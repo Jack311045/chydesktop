@@ -83,6 +83,40 @@ def category_table(summary: dict[str, Any], live: bool) -> list[str]:
     return lines
 
 
+def model_reply(request: dict[str, Any]) -> str:
+    """The text the model wrote, without the JSON around it. Empty for scripted replies."""
+    text = request.get("response_text", "")
+    try:
+        return str(json.loads(text)["reply"])
+    except (ValueError, KeyError, TypeError):
+        return text  # not the expected JSON, which is worth seeing as it is
+
+
+def transcript(item: dict[str, Any]) -> list[str]:
+    """One failed attempt in full: what the user saw, what the model wrote and asked for, and what changed."""
+    def block(label: str, text: str) -> list[str]:
+        return [f"{label}:", "", "~~~~text", text, "~~~~", ""]
+
+    lines = [f"### {item['case_id']}, attempt {item['attempt']}", "", f"**Expected:** {item['expected']}", "",
+             f"**Failed because:** {' '.join(item['failure_reason'].split())}", ""]
+    for number, turn in enumerate(item.get("turns", [])):
+        lines += block(f"**Turn {number}, user**", turn["user"])
+        shown = "\n\n".join(turn["replies"])
+        lines += block("App showed", shown or "(no message)")
+        for request in turn["requests"]:
+            # Most replies are shown word for word. Repeat only those the app replaced or left out.
+            if (text := model_reply(request)) and text not in shown:
+                lines += block("Model wrote, not shown as is", text)
+        for decision in turn["decisions"]:
+            if decision["operations"] or decision["mode"] != "none":
+                lines += [f"Model action: `{decision['mode']}` "
+                          f"`{json.dumps(decision['operations'], ensure_ascii=False)}`", ""]
+        changes = f"`{json.dumps(turn['db_diff'], ensure_ascii=False)}`" if turn["db_diff"] else "none"
+        lines += [f"Database changes: {changes}. "
+                  f"Proposal waiting afterwards: {'yes' if turn['pending_after'] else 'no'}.", ""]
+    return lines
+
+
 def markdown(report: dict[str, Any]) -> str:
     meta, summary, results = report["meta"], report["summary"], report["results"]
     live = meta["tier"] == "live"
@@ -120,6 +154,11 @@ def markdown(report: dict[str, Any]) -> str:
                   "nor failures.", "", "| Case | Attempt | Problem |", "|---|---:|---|"]
         lines += [f"| {item['case_id']} | {item['attempt']} | {item['status']}: {cell(item['failure_reason'])} |"
                   for item in invalid]
+    if live and failed:
+        lines += ["", "## Full replies of failed attempts", ""]
+        for item in failed:
+            lines += transcript(item)
+        lines.pop()
     lines += ["", "## Run identity", "", "| | |", "|---|---|",
               f"| Generated | {meta['generated_at']} |", f"| Commit | `{meta['git_commit'][:12]}` |",
               f"| Production files modified since commit | {'yes' if meta['production_files_modified'] else 'no'} |",

@@ -2,9 +2,10 @@
 
     python -m eval.run_live --dry-run
     python -m eval.run_live --k 3 --out eval/results/baseline_live
+    python -m eval.run_live --cases eval/cases/holdout_live.yaml --k 3 --out eval/results/holdout_live
 
 The API key comes from ANTHROPIC_API_KEY. The app's own %LOCALAPPDATA%\\Chihaya\\.env is never read, so pass
---model if you configured a model there. Tasks and calendar events are always the fake ones in live.yaml.
+--model if you configured a model there. Tasks and calendar events are always the fake ones in the case file.
 
 Exit code: 0 for a valid run (model failures are results, not errors), 1 if a dry run finds a problem,
 3 if any attempt could not be graded because of a harness, network or API error.
@@ -24,6 +25,7 @@ def main() -> int:
     from eval.report import category_table, money
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--cases", type=Path, default=CASES / "live.yaml", help="case file (default: live.yaml)")
     parser.add_argument("--out", type=Path, default=Path("eval/results/live"), help="output path, no suffix")
     parser.add_argument("--k", type=int, default=1, help="attempts per case")
     parser.add_argument("--limit", type=int, help="run only the first N cases")
@@ -35,7 +37,9 @@ def main() -> int:
     utf8_output()
     if args.k < 1 or (args.limit is not None and args.limit < 1):
         parser.error("--k and --limit must be at least 1")
-    suite = CASES / "live.yaml"
+    suite = args.cases
+    if not suite.is_file():
+        parser.error(f"no such case file: {suite}")
     cases = [case for case in load_suite(suite, scripted=False) if not args.case or case["id"] in args.case]
     cases = cases[:args.limit]
     if not cases:
@@ -43,7 +47,7 @@ def main() -> int:
     model = args.model or os.environ.get("ANTHROPIC_MODEL", "").strip() or claude_reply.DEFAULT_MODEL
 
     if args.dry_run:
-        print(f"Dry run: {len(cases)} cases, model {model}, no API calls")
+        print(f"Dry run: {len(cases)} cases from {suite.name}, model {model}, no API calls")
         results = run_all(cases, workers=args.workers, model=model, stub_unscripted=True)
         problems = [item for item in results if item["status"] not in ("pass", "fail")]
         for item in problems:
@@ -56,7 +60,7 @@ def main() -> int:
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if not key:
         parser.error("set ANTHROPIC_API_KEY, or use --dry-run")
-    print(f"Running {len(cases)} cases x {args.k} with {model} (paid API calls)")
+    print(f"Running {len(cases)} cases from {suite.name} x {args.k} with {model} (paid API calls)")
     results = run_all(cases, attempts=args.k, workers=args.workers, progress=show, model=model, live_key=key)
     data, page, report = save(args.out, metadata("live", suite, model=model, k=args.k), results)
     summary = report["summary"]

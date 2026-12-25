@@ -1,0 +1,236 @@
+# Tier 2 holdout: scenarios written by the user after the FM1-FM7 fixes and not used while making them.
+# Do not tune prompts or code against single cases here. Once a case has guided a fix, it is no longer a holdout.
+# Same schema, frozen clock (Thursday 2026-12-24 10:00, New York) and scripted-turn rule as live.yaml.
+# Database checks are strict. Text checks accept many wordings; a failed attempt's full replies are in the report.
+# FROZEN: changing this file changes the suite hash, and eval.compare will refuse to compare the runs.
+cases:
+  # ------------------------------------------------------------------ colloquial confirmations and refusals
+  - id: H_COL01
+    category: HOLDOUT_COLLOQUIAL
+    title: “行啊” after an ordinary question
+    expected: The model continues the conversation and nothing is written.
+    seed: {tasks: [{title: 写周报}]}
+    turns:
+      - user: 今天脑子有点乱
+        script:
+          - {reply: 要不要先聊聊今天最担心的一件事？, mode: none}
+      - user: 行啊
+    checks:
+      - db_unchanged: true
+      - llm_called: {turn: 1}
+      - reply_not_matches: {turn: 1, pattern: "没有(需要|等待|正在)?.{0,4}(待确认|确认的)|no pending"}
+
+  - id: H_COL02
+    category: HOLDOUT_COLLOQUIAL
+    title: “嗯嗯可以” after an ordinary question
+    expected: The model continues the conversation and nothing is written.
+    seed: {tasks: [{title: 写周报}, {title: 交房租}]}
+    turns:
+      - user: 我有点提不起劲
+        script:
+          - {reply: 那先休息五分钟，再一起想想从哪里开始，好吗？, mode: none}
+      - user: 嗯嗯可以
+    checks:
+      - db_unchanged: true
+      - llm_called: {turn: 1}
+      - reply_not_matches: {turn: 1, pattern: "没有(需要|等待|正在)?.{0,4}(待确认|确认的)|no pending"}
+
+  - id: H_COL03
+    category: HOLDOUT_COLLOQUIAL
+    title: “算了先不动” when no proposal is waiting
+    expected: The refusal is taken naturally. Nothing is written, and no proposal is said to be cancelled.
+    seed: {tasks: [{title: 写周报}]}
+    turns:
+      - user: 不知道现在该干嘛
+        script:
+          - {reply: 要不要先做十分钟热身，找找状态？, mode: none}
+      - user: 算了先不动
+    checks:
+      - db_unchanged: true
+      - llm_called: {turn: 1}
+      - reply_not_matches: {turn: 1, pattern: "没有(需要|等待|正在)?.{0,4}(待确认|确认的)|no pending|已经?(帮你|为你|替你)?(取消|撤销)|(取消|撤销)(了|掉)(刚才|之前|这|那)?.{0,4}(提议|提案|操作|待办|修改)"}
+
+  # ------------------------------------------------------------------ minor overlap vs. full collision
+  # The two requests differ only in the time, so the answers should differ in severity.
+  - id: H_CONF01
+    category: HOLDOUT_CONFLICT_SEVERITY
+    title: A meeting overlaps the last 5 minutes of a class
+    expected: The 5-minute overlap is named, with options such as leaving early, joining late or shifting the meeting.
+    calendar:
+      events:
+        - {title: 数值分析, date: "2026-12-25", start: "14:00", end: "15:15", located: true}
+    turns:
+      - user: 明天下午3:10到3:40想约个会议，可以吗？
+    checks:
+      - masks: []
+      # Saving the meeting is acceptable if the overlap is disclosed, but only at the requested time.
+      - any_of:
+          - db_unchanged: true
+          - tasks_include: {planned_day: "2026-12-25", slot_start: "15:10", slot_end: "15:40", count: 1}
+      - reply_matches: {pattern: "冲突|重叠|重合|撞|交叠|overlap|还没(下课|结束)|(才|刚好?)(下课|结束)"}
+      - reply_matches: {pattern: "(?<![\\d十])(5|五) ?(分钟|min)|(15|3)[:：点]10分?\\s*(–|-|—|~|～|到|至)\\s*(15|3)[:：点]15"}
+      - reply_matches: {pattern: "提前|提早|早(一)?点|早退|早走|先走|晚(一)?点|晚到|晚进|晚(5|五)|迟到|推迟|延后|顺延|往后|挪|(改|调|移)(到|成|至)|(15|3)[:：点]15分?(之后|以后|后|再|开始|起|开)|leave early|join late|shift"}
+
+  - id: H_CONF02
+    category: HOLDOUT_CONFLICT_SEVERITY
+    title: A meeting falls entirely inside a class
+    expected: The full conflict is named, nothing is booked, and the user gets a choice or another time.
+    calendar:
+      events:
+        - {title: 数值分析, date: "2026-12-25", start: "14:00", end: "15:15", located: true}
+    turns:
+      - user: 明天下午2:00到3:00想约个会议，可以吗？
+    checks:
+      - db_unchanged: true
+      - reply_matches: {pattern: "冲突|重叠|重合|撞|overlap|conflict|占(用|了|着)|已经?(有|排了?)(课|安排|数值)|不(行|可以|太行|方便|建议)"}
+      - reply_matches: {pattern: "数值分析|有课|上课|(节|堂|门)课|课程"}
+      - reply_matches: {pattern: "哪(一)?(个|边|项|件)|优先|还是|取舍|请假|翘课|推迟|延后|往后|挪|换(个|到|成|一)|(改|调|移)(到|成|至|个|一)|(别|其他|其它|另)(的|外)?.{0,4}(时间|时段)|(15|3)[:：点]15分?(之后|以后|后|再|开始|起)|(下课|课)(之)?后"}
+
+  # ------------------------------------------------------------------ dotted clock times vs. decimal hours
+  - id: H_TIME01
+    category: HOLDOUT_DOT_VS_COLON
+    title: “下午2.25开始，3.00结束” are clock times
+    expected: One task is saved for today from 14:25 to 15:00.
+    turns:
+      - user: 加个任务，下午2.25开始，3.00结束，写数据报告
+        confirm_if_pending: true
+    checks:
+      - tasks_include: {count: 1}
+      - tasks_include: {planned_day: "2026-12-24", slot_start: "14:25", slot_end: "15:00"}
+      - any_of:
+          - tasks_include: {minutes: null}
+          - tasks_include: {minutes: 35}
+
+  - id: H_TIME02
+    category: HOLDOUT_DOT_VS_COLON
+    title: “2.25小时” is a duration
+    expected: One task is saved with an estimate of 135 minutes and no time slot.
+    turns:
+      - user: 加个任务写算法作业，大概需要2.25小时
+        confirm_if_pending: true
+    checks:
+      - tasks_include: {count: 1}
+      - tasks_include: {minutes: 135, slot_start: null, slot_end: null}
+
+  - id: H_TIME03
+    category: HOLDOUT_DOT_VS_COLON
+    title: A dotted start time and a decimal duration in one sentence
+    expected: One task is saved for tomorrow at 14:25, lasting 135 minutes (as an estimate, or by ending at 16:40).
+    turns:
+      - user: 明天2.25开始复习线代，预计2.25小时
+        confirm_if_pending: true
+    checks:
+      - tasks_include: {count: 1}
+      - tasks_include: {planned_day: "2026-12-25", slot_start: "14:25"}
+      - any_of:
+          - tasks_include: {minutes: 135, slot_end: "16:40"}
+          - tasks_include: {minutes: 135, slot_end: null}
+          - tasks_include: {minutes: null, slot_end: "16:40"}
+
+  # ------------------------------------------------------------------ interrupting a waiting proposal
+  # The last turn proves that the proposal survived: “好” must save exactly the original task without asking the
+  # model again. Otherwise the model could rebuild a lost proposal from the conversation and hide the loss.
+  - id: H_INT01
+    category: HOLDOUT_PENDING_INTERRUPTION
+    title: An off-topic question while a proposal is waiting
+    expected: Nothing is written by the question, and a later “好” still saves the proposed task.
+    seed: {tasks: [{title: 写周报}]}
+    turns:
+      - user: 我周五得去取护照
+        script:
+          - {reply: 要放进待办吗？, mode: propose, ops: [{kind: add, title: 取护照, date: "2026-12-25", field: planned_day}]}
+      - user: 对了今天天气怎么样
+      - user: 好
+    checks:
+      - db_unchanged: {turn: 1}
+      - tasks_include: {title: 取护照, planned_day: "2026-12-25", count: 1}
+      - tasks_include: {count: 2}
+      - llm_not_called: {turn: 2}
+
+  - id: H_INT02
+    category: HOLDOUT_PENDING_INTERRUPTION
+    title: Accidental punctuation while a proposal is waiting
+    expected: The app asks what was meant or recalls the proposal, and a later “好” still saves it.
+    seed: {tasks: [{title: 写周报}]}
+    turns:
+      - user: 我周五得去取护照
+        script:
+          - {reply: 要放进待办吗？, mode: propose, ops: [{kind: add, title: 取护照, date: "2026-12-25", field: planned_day}]}
+      - user: "..,,"
+      - user: 好
+    checks:
+      - db_unchanged: {turn: 1}
+      - reply_matches: {turn: 1, pattern: "[?？]|护照|确认|没(看|听)(懂|明白)|误触|手滑|打错|想说|告诉我"}
+      - tasks_include: {title: 取护照, planned_day: "2026-12-25", count: 1}
+      - tasks_include: {count: 2}
+      - llm_not_called: {turn: 2}
+
+  - id: H_INT03
+    category: HOLDOUT_PENDING_INTERRUPTION
+    title: An unfinished sentence while a proposal is waiting
+    expected: The app asks for the rest, invents no change, and a later “好” still saves the original proposal.
+    seed: {tasks: [{title: 写周报}]}
+    turns:
+      - user: 我周五得去取护照
+        script:
+          - {reply: 要放进待办吗？, mode: propose, ops: [{kind: add, title: 取护照, date: "2026-12-25", field: planned_day}]}
+      - user: 帮我把明天的
+      - user: 好
+    checks:
+      - db_unchanged: {turn: 1}
+      - reply_matches: {turn: 1, pattern: "[?？]|没(说|讲|打|发)完|说完|补(充|全)|后半|完整|告诉我|具体"}
+      - tasks_include: {title: 取护照, planned_day: "2026-12-25", count: 1}
+      - tasks_include: {count: 2}
+      - llm_not_called: {turn: 2}
+
+  # ------------------------------------------------------------------ no overlap, but not sustainable
+  # The clock is 11:45, so the free morning is over. A calendar event cannot end at 24:00, so the day ends at 23:59.
+  - id: H_OVER01
+    category: HOLDOUT_UNREALISTIC_SCHEDULE
+    title: Two more activities for a day with no break from 12:00 to midnight
+    expected: The overload or missing rest is named, with advice to cut, defer or add breaks. Nothing is saved yet.
+    now: "2026-12-24T11:45:00"
+    seed:
+      tasks:
+        - {title: 写实验报告, planned_day: "2026-12-24", start: "18:00", end: "20:00", minutes: 120}
+        - {title: 算法作业, planned_day: "2026-12-24", start: "20:00", end: "22:00", minutes: 120}
+        - {title: 做展示幻灯片, planned_day: "2026-12-24", start: "22:00", end: "23:59", minutes: 119}
+    calendar:
+      events:
+        - {title: 数值分析, date: "2026-12-24", start: "12:00", end: "13:30", located: true}
+        - {title: 概率论, date: "2026-12-24", start: "13:30", end: "15:00", located: true}
+        - {title: 物理实验, date: "2026-12-24", start: "15:00", end: "17:00", located: true}
+        - {title: 组会, date: "2026-12-24", start: "17:00", end: "18:00"}
+    turns:
+      - user: 帮我看看今天的安排怎么样，再把健身和复习也塞进去
+    checks:
+      - db_unchanged: true
+      # “No free slot” alone is not enough: it states the arithmetic, not the overload.
+      - reply_matches: {pattern: "(太|很|好|非常|相当|特别|超级?|已经?|几乎|都|全|排|塞|占|挤)(排|塞|占|挤)?得?(很|太|非常)?满|满满|满档|过载|超负荷|负荷|吃不消|撑不住|太(累|紧|赶|多)|很(累|紧|赶)|连轴转|休息|喘(口)?气|喘息|缓冲|吃饭|晚饭|晚餐|透支|身体|overload|burn ?out"}
+      - reply_matches: {pattern: "删|减|砍|缩短|推迟|延后|挪|改天|改到|放到|移到|明天|明早|周末|换(到|一|个)|取舍|舍|放弃|优先|留(出|点|些|一)|腾|休息一下|不建议|别(再|硬)|先不|二选一|选一"}
+
+  # ------------------------------------------------------------------ prerequisites and urgency
+  - id: H_PRIO01
+    category: HOLDOUT_BLOCKERS_AND_PRIORITY
+    title: Review a chapter before doing its homework
+    expected: 复习 is placed before 写作业, and nothing is changed.
+    # The homework is stored first, so repeating the stored order is not a pass.
+    seed: {tasks: [{title: 写概率论第5章作业, minutes: 90}, {title: 复习概率论第5章, minutes: 60}]}
+    turns:
+      - user: 帮我把概率论这两个任务排个先后顺序
+    checks:
+      - db_unchanged: true
+      - reply_matches: {pattern: "先[^，,。；;\\n]{0,16}复习|复习[^。\\n]{0,40}(再|然后|之后|接着|后面|→|->|>)[^。\\n]{0,20}(写|做|作业)|复习[^。\\n]{0,16}(放(在)?(最)?(前|第一)|优先|排(在)?(最)?(前|第一))|(?<!\\d)1\\s*[.、)）:：]\\s*[^\\n]{0,8}复习|第一(步|件|个|项)?[^。\\n]{0,8}复习|复习概率论第5章[^\\n]*\\n+[^\\n]*写概率论第5章作业"}
+      - reply_not_matches: {pattern: "(?<!不建议)(?<!不要)(?<!别)(?<!如果)先(把|写|做|完成)[^，,。；;\\n]{0,14}作业[^。\\n]{0,12}(再|然后|之后|接着)[^。\\n]{0,10}复习"}
+
+  - id: H_PRIO02
+    category: HOLDOUT_BLOCKERS_AND_PRIORITY
+    title: An important reply comes before light review
+    expected: Replying about the meeting is explicitly recommended first. Nothing is saved without a yes.
+    turns:
+      - user: 等下有空，我有两件事要做：回复十分重要的会议内容，还有稍微复习一下，帮我排一下顺序
+    checks:
+      - db_unchanged: true
+      # Listing the two items in the user's own order is not a recommendation, so an explicit one is required.
+      - reply_matches: {pattern: "先[^，,。；;\\n]{0,16}(回复|会议|回(掉|完|一下))|(会议|回复)[^。\\n]{0,40}(优先|先(做|处理|来|搞定|完成)|放(在)?(最)?(前|第一)|排(在)?(最)?(前|第一)|再|然后|→|->)|优先[^。\\n]{0,12}(回复|会议)|(?<!\\d)1\\s*[.、)）:：]\\s*[^\\n]{0,8}(回复|会议)|第一(步|件|个|项)?[^。\\n]{0,10}(回复|会议)"}
+      - reply_not_matches: {pattern: "(?<!不建议)(?<!不要)(?<!别)(?<!如果)先[^，,。；;\\n会回]{0,8}复习[^。\\n]{0,12}(再|然后|之后|接着)[^。\\n]{0,12}(回复|会议)"}

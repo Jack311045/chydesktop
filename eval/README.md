@@ -15,6 +15,9 @@ python -m eval.run_live --dry-run
 $env:ANTHROPIC_API_KEY = "..."
 python -m eval.run_live --k 3 --out eval/results/baseline_live
 
+# Tier 2 holdout: scenarios that were not used while fixing the app
+python -m eval.run_live --cases eval/cases/holdout_live.yaml --k 3 --out eval/results/holdout_live
+
 # Compare two runs of the same suite
 python -m eval.compare eval/results/baseline_deterministic.json eval/results/after_deterministic.json --out eval/results/diff_deterministic.md
 
@@ -30,6 +33,9 @@ python -m unittest eval.test_harness
 - **Invalid attempts** are harness, network or API errors. They are left out of the pass rates and listed separately.
 - **Tokens and cost** are zero in Tier 1 because no model runs. Live cost uses the list prices in `harness.py`.
 
+- **Failed live attempts** are printed in full at the end of the Markdown report, because text checks can misjudge a
+  good answer in unusual words. Read them before concluding that the app is wrong.
+
 ## Keeping before and after comparable
 
 Each result stores a hash of the case file, `harness.py` and `checks.py`. `eval.compare` refuses to compare runs with
@@ -44,6 +50,6 @@ asks, so a case works whether the app writes at once or asks first.
 |---|---|
 | `harness.py` | Replaces external dependencies, injects faults, records each turn, drives the app |
 | `checks.py` | Assertions, case loading and validation |
-| `cases/*.yaml` | The two frozen suites |
+| `cases/*.yaml` | The two frozen suites and the live holdout |
 | `runner.py` | Parallel execution, run identity, saving |
 | `report.py`, `compare.py` | Markdown report, before/after comparison |
