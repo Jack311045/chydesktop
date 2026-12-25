@@ -362,6 +362,11 @@ class ClaudeTests(unittest.TestCase):
             with patch("chihaya.request_reply", return_value=TaskReply("Shall I add it?", "focused", action)):
                 send("Propose a task")
 
+        # With nothing waiting, "yes" and "好" are ordinary messages for Claude.
+        nothing_waiting = patch("chihaya.request_reply", return_value=TaskReply(
+            "What would you like to do?", "neutral", TaskAction("none", ())))
+        nothing_waiting.start()
+        self.addCleanup(nothing_waiting.stop)
         try:
             send("yes please")
             propose("Send two job applications")

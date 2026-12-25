@@ -29,6 +29,21 @@ class CalendarContext:
     selected: tuple[str, ...]
 
 
+def month_day(month: int, day: int, today: date) -> date:
+    """The date meant by “1/5”. More than a month ago means the next one: on December 24 it is January 5 ahead.
+
+    A more recent past date stays in this year, so “what was I doing 12/20?” still works.
+    """
+    for year in (today.year, today.year + 1):
+        try:
+            result = date(year, month, day)
+        except ValueError:  # February 29
+            continue
+        if (today - result).days <= 31:
+            return result
+    raise ValueError("No such date this year or next.")
+
+
 def parse_calendar_query(message: str, *, connected: bool, today: date,
                          window: tuple[str, str] = ("08:00", "18:00"),
                          active: CalendarQuery | None = None) -> CalendarQuery | None:
@@ -66,7 +81,7 @@ def parse_calendar_query(message: str, *, connected: bool, today: date,
         if explicit and explicit[1]:
             day = date(int(explicit[1]), int(explicit[2]), int(explicit[3]))
         elif explicit:
-            day = date(today.year, int(explicit[4]), int(explicit[5]))
+            day = month_day(int(explicit[4]), int(explicit[5]), today)
         elif relative:
             day = today + timedelta(days=int(relative[0] in ("明天", "tomorrow")))
         else:
@@ -159,7 +174,10 @@ def calendar_answer(query: CalendarQuery, reader: CalendarReader, zone: ZoneInfo
     try:
         saved_slots = slot_intervals(store.open_tasks(), query.day, zone) if store else []
     except TaskError:
-        saved_slots = []
+        # Without the saved plans, occupied time would look free.
+        return heading + "\n" + (
+            "本机待办暂时无法读取，不知道哪些时间已经有安排，所以没有计算空档。请稍后再试。" if query.chinese else
+            "Your saved plans could not be read, so openings were not calculated. Please try again."), None
     free = openings(snapshot, query.start, query.end, now, saved_slots)
     if query.plan and store is None:
         raise TaskError("本机待办存储不可用。")

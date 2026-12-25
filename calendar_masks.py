@@ -15,6 +15,7 @@ from tasks import Task, TaskError, TaskStore
 PLAN_CALENDAR = "本机待办"
 MAX_LISTED_EVENTS = 60
 MAX_LOOKUP_DAYS = 4
+MAX_LOOKUP_DISTANCE = 31  # days before or after today
 
 
 def plan_events(tasks: Sequence[Task], days: Sequence[date], zone: ZoneInfo) -> list[Event]:
@@ -77,17 +78,27 @@ def listing(snapshots: Sequence[CalendarDay], zone: ZoneInfo) -> tuple[dict[str,
     return payload, index
 
 
-def lookup_days(dates: Sequence[str], today: date) -> list[date]:
-    """Valid, de-duplicated dates the model asked about (at most MAX_LOOKUP_DAYS, near today)."""
-    days: list[date] = []
+def split_lookup(dates: Sequence[str], today: date) -> tuple[list[date], list[date]]:
+    """Valid, de-duplicated dates the model asked about: (days to read, days left out).
+
+    At most MAX_LOOKUP_DAYS near today are read. The rest are returned so the omission can be disclosed.
+    """
+    near: list[date] = []
+    far: list[date] = []
     for value in dates:
         try:
             day = date.fromisoformat(value.strip()[:10])
         except ValueError:
             continue
-        if abs((day - today).days) <= 31 and day not in days:
-            days.append(day)
-    return sorted(days)[:MAX_LOOKUP_DAYS]
+        group = near if abs((day - today).days) <= MAX_LOOKUP_DISTANCE else far
+        if day not in group:
+            group.append(day)
+    near.sort()
+    return near[:MAX_LOOKUP_DAYS], sorted([*near[MAX_LOOKUP_DAYS:], *far])
+
+
+def lookup_days(dates: Sequence[str], today: date) -> list[date]:
+    return split_lookup(dates, today)[0]
 
 
 def require_event(index: dict[str, Event] | None, target: str, chinese: bool) -> Event:

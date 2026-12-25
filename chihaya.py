@@ -16,7 +16,9 @@ from tzlocal import get_localzone
 
 from availability import openings, place_tasks, slot_intervals
 from calendar_chat import CalendarContext, CalendarQuery, calendar_answer, parse_calendar_query, planning_time, validate_window
-from calendar_masks import listing as event_listing, lookup_days, mask_event, plan_events
+from calendar_masks import (
+    MAX_LOOKUP_DAYS, MAX_LOOKUP_DISTANCE, listing as event_listing, mask_event, plan_events, split_lookup,
+)
 from calendar_reader import CalendarDay, CalendarError, CalendarReader, Event, SNAPSHOT_MAX_AGE, apply_masks, event_key
 from calendar_view import CalendarRefresh, CalendarView
 from chat_view import ChatView
@@ -34,8 +36,8 @@ from mail_actions import CONTENT_LIMIT, SCAN_LIMIT, MailAction, MailScan
 from office_view import OfficeView, SceneButton, office_icon
 from screenshot_ocr import OcrConfig, ScreenshotOcrLineEdit
 from task_chat import (
-    Operation, Proposal, TaskReply, UndoEntry, apply_task_reply, approve, task_context, time_budget,
-    with_calendar_events,
+    EVENT_KINDS, READ_KINDS, Operation, Proposal, TaskAction, TaskOutcome, TaskReply, UndoEntry, apply_task_reply,
+    approve, correct_claim, requests_change, task_context, time_budget, unavailable_context, with_calendar_events,
 )
 from task_views import TaskView, TodayView
 from tasks import Task, TaskError, TaskStore, is_due, minutes_value, plan_text, plan_today, task_fields
@@ -162,6 +164,10 @@ class Portrait(QWidget):
             painter.drawText(QRectF(0, 749, 640, 50), Qt.AlignmentFlag.AlignCenter, "Chihaya")
 
 
+def is_chinese(text: str) -> bool:
+    return re.search(r"[\u3400-\u9fff]", text) is not None
+
+
 class ClaudeRequest(QThread):
     def __init__(self, data_dir: Path, message: str, history: tuple[tuple[str, str], ...]) -> None:
         super().__init__()
@@ -177,6 +183,12 @@ class ClaudeRequest(QThread):
         self.calendar: tuple[CalendarQuery, CalendarReader, ZoneInfo, TaskStore | None, bool] | None = None
         self.calendar_context: CalendarContext | None = None
         self.safe_calendar_reply = ""
+        self.openings_known = False  # False when the calendar or the saved plans could not be read
+        self.notices: list[str] = []  # what the user must know about missing context, whatever the model says
+
+    @property
+    def chinese(self) -> bool:
+        return is_chinese(self.message)
 
     def run(self) -> None:
         try:
@@ -189,6 +201,7 @@ class ClaudeRequest(QThread):
                 if selected is not None:
                     self.calendar_context = CalendarContext(query, zone, selected)
                 summary, model_summary = calendar_answer(query, reader, zone, store, selected=selected)
+                self.openings_known = model_summary is not None
                 self.safe_calendar_reply = model_summary or "日历空档暂时不可用。"
                 self.reply = Reply(summary, "focused")
                 if use_claude and model_summary is not None:
@@ -198,10 +211,15 @@ class ClaudeRequest(QThread):
                     except ClaudeError as error:
                         self.error = str(error)
                     else:
-                        self.reply = Reply(f"{explanation.reply}\n\n{summary}", explanation.expression)
+                        # This request can only explain openings, so any change it claims did not happen.
+                        text = correct_claim(explanation.reply, self.chinese)
+                        self.reply = Reply(f"{text}\n\n{summary}", explanation.expression)
                 return
             reply = request_reply(self.data_dir, self.message, self.history, task_context=self.task_context)
-            if isinstance(reply, TaskReply) and reply.action.mode == "lookup" and self.lookup_source is not None:
+            # A lookup sent along with changes comes first: the model decides the changes again after seeing the days.
+            if (isinstance(reply, TaskReply) and self.lookup_source is not None and (
+                    reply.action.mode == "lookup" or any(
+                        op.kind == "lookup_events" for op in reply.action.operations))):
                 reply = self.answer_lookup(reply)
             self.reply = reply
         except (CalendarError, ClaudeError, TaskError) as error:
@@ -212,19 +230,41 @@ class ClaudeRequest(QThread):
         assert self.lookup_source is not None
         reader, zone = self.lookup_source
         today = datetime.now(zone).date()
-        days = lookup_days([op.date for op in first.action.operations if op.kind == "lookup_events"], today)
+        days, skipped = split_lookup(
+            [op.date for op in first.action.operations if op.kind == "lookup_events"], today)
         shown: dict[str, object]
         try:
             if not days:
-                raise CalendarError("没有收到有效的日期。")
+                raise CalendarError(f"只能查看今天前后 {MAX_LOOKUP_DISTANCE} 天内的日程。" if skipped
+                                    else "没有收到有效的日期。")
             snapshots = [reader.read(day, zone, reuse=True) for day in days]
             shown, self.events = event_listing(snapshots, zone)
             if any(snapshot.failures for snapshot in snapshots):
                 shown["note"] = "Some selected calendars could not be read, so these days may be incomplete."
         except CalendarError as error:
             shown = {"unavailable": str(error)}
-        return request_reply(self.data_dir, self.message, self.history,
-                             task_context=with_calendar_events(self.task_context, shown))
+        else:
+            if skipped:
+                dates = [day.isoformat() for day in skipped]
+                shown["days_not_read"] = dates
+                shown["days_not_read_note"] = (
+                    f"Only {len(days)} days were read; the days in days_not_read were omitted (limit: "
+                    f"{MAX_LOOKUP_DAYS} days per message, within {MAX_LOOKUP_DISTANCE} days of today). Do not say "
+                    "anything about them except that they were not checked, and offer to continue with them.")
+                self.notices.append(
+                    f"（这次只看了 {len(days)} 天的日历，没有查看：{'、'.join(dates)}。）" if self.chinese else
+                    f"(Only {len(days)} days of the calendar were read. Not checked: {', '.join(dates)}.)")
+        reply = request_reply(self.data_dir, self.message, self.history,
+                              task_context=with_calendar_events(self.task_context, shown))
+        asked = tuple(op for op in first.action.operations
+                      if op.kind not in (*READ_KINDS, *EVENT_KINDS, "lookup_events"))
+        if asked and isinstance(reply, TaskReply) and not reply.action.operations and (
+                reply.action.mode in ("none", "lookup")):
+            # The changes that came with the lookup were left out of the second answer. Don't lose them: after
+            # seeing events they are staged for a yes, and otherwise they run only if the model meant to run them.
+            mode = "execute" if self.events or first.action.mode == "execute" else "propose"
+            reply = replace(reply, action=TaskAction(mode, asked))
+        return reply
 
 
 class MainWindow(QMainWindow):
@@ -1143,7 +1183,9 @@ class MainWindow(QMainWindow):
                 validate_window(start, end)
                 free = openings(snapshot, start, end, now,
                                 slot_intervals(tasks or [], snapshot.day, snapshot.zone))
-                if free:
+                if tasks is None:  # saved plans are unknown, so free time is too
+                    opening_copy = "待办无法读取，未计算"
+                elif free:
                     left, right = (stamp.astimezone(self.calendar.zone) for stamp in free[0])
                     opening_copy = f"{left:%H:%M}–{right:%H:%M}"
                 else:
@@ -1222,35 +1264,43 @@ class MainWindow(QMainWindow):
         message = self.entry.text().strip()
         if not message or self.request is not None or self.mail_chat_pending or self.daily_chat or self.quitting:
             return
+        claude = self.mode.currentIndex() != 0
         normalized = message.casefold().strip(" \t.!?。！？")
         if normalized in {"yes", "yes please", "yes, please", "ok", "okay", "confirm", "好", "好的", "可以", "確認", "确认"}:
-            action, self.pending_action = self.pending_action, None
+            action = self.pending_action
             if action is not None and self.store is not None:
-                chinese = bool(re.search(r"[\u3400-\u9fff]", message))
-                outcome = approve(action, self.store, datetime.now(self.calendar.zone).replace(tzinfo=None), chinese)
-                self.last_undo = outcome.undo or self.last_undo
+                self.pending_action = None
+                outcome = approve(action, self.store, datetime.now(self.calendar.zone).replace(tzinfo=None),
+                                  is_chinese(message))
+                self.keep_undo(outcome)
                 if outcome.changed:
                     self.refresh_task_views()
                     self.status.setText("待办已保存到本机。")
                 self.remember(message, outcome.memory)
                 self.show_reply(message, outcome.reply)
                 return
-            self.show_reply(message, Reply("目前没有待确认的操作。" if not normalized.isascii()
-                                           else "There is no pending action to confirm.", "neutral"))
-            return
+            if not claude:
+                self.show_reply(message, Reply("目前没有待确认的操作。" if not normalized.isascii()
+                                               else "There is no pending action to confirm.", "neutral"))
+                return
+            # Nothing is waiting, so this answers something Claude said: let it through.
         if normalized in {"no", "no thanks", "no, thanks", "cancel", "不要", "不用", "取消", "不"} and self.pending_action:
             self.pending_action = None
+            self.remember(message, "[App: the pending proposal was cancelled; nothing changed.]")
             self.show_reply(message, Reply("已取消，没有改动待办。" if not normalized.isascii()
                                            else "Cancelled. No tasks were changed.", "neutral"))
             return
-        pending, self.pending_action = self.pending_action, None
+        # A waiting proposal is only dropped once this message has been answered, so a failed request keeps it.
+        pending = self.pending_action
+        wants_change = claude and requests_change(message)
         locale = QLocale().bcp47Name().lower()
         preferred = ("zh-Hant" if any(part in locale for part in ("hant", "-tw", "-hk", "-mo"))
                      else "zh-Hans" if locale.startswith("zh") else "en")
         if command := brief_command(message, preferred):
+            self.pending_action = None
             self.start_daily_brief((message, *command))
             return
-        if (re.search(r"\bwhat should i do\b", normalized)
+        if (not wants_change and re.search(r"\bwhat should i do\b", normalized)
                 and re.search(r"\bi (?:only )?have\b", normalized)
                 and (budget := time_budget(normalized)) is not None):
             try:
@@ -1260,10 +1310,12 @@ class MainWindow(QMainWindow):
                 text = plan_text(plan_today(self.store.open_tasks(), budget, now))
             except TaskError as error:
                 text = str(error)
+            self.pending_action = None
             self.remember("The user requested a manual time-budget plan.", "The app displayed the local plan.")
             self.show_reply(message, Reply(text, "focused"))
             return
         if kind := chat_mail_kind(message):
+            self.pending_action = None
             self.mail_chat_pending = True
             self.status.setText("正在本机查看 Gmail…")
             for control in (self.mode, self.entry, self.send_button, self.clear_button):
@@ -1271,33 +1323,45 @@ class MainWindow(QMainWindow):
             self.mail.refresh(chat=message, kind=kind)
             return
         try:
-            query = parse_calendar_query(
+            # The availability answer is read-only. A message that also asks for a change goes to the model,
+            # which can look at the calendar and return the change.
+            query = None if wants_change else parse_calendar_query(
                 message, connected=self.calendar.reader.token.is_file(),
                 today=datetime.now(self.calendar.zone).date(),
                 window=(self.today.start.text(), self.today.end.text()),
                 active=self.calendar_context.query if self.calendar_context else None,
             )
+            if query is not None and self.store is None:
+                raise TaskError("本机待办存储不可用，不知道哪些时间已经有安排，无法计算空档。")
         except TaskError as error:
+            self.pending_action = None
             self.status.setText(str(error))
             self.show_reply(message, Reply(str(error), "focused"))
             return
-        if self.mode.currentIndex() == 0 and query is None:
+        if not claude and query is None:
+            self.pending_action = None
             self.show_reply(message, respond(message))
             return
         self.request = ClaudeRequest(self.data_dir, message, tuple(self.claude_history))
         self.request.pending = pending
-        if self.store is not None and self.mode.currentIndex() != 0:
-            self.request.lookup_source = (self.calendar.reader, self.calendar.zone)
+        if claude:
+            now = datetime.now(self.calendar.zone).replace(tzinfo=None)
             try:
-                self.request.task_context = task_context(
-                    self.store, datetime.now(self.calendar.zone).replace(tzinfo=None), pending)
+                if self.store is None:
+                    raise TaskError("本机待办存储不可用。")
+                self.request.lookup_source = (self.calendar.reader, self.calendar.zone)
+                self.request.task_context = task_context(self.store, now, pending)
             except TaskError:
-                self.request.task_context = None
+                self.request.task_context = unavailable_context(now, pending)
+                if query is None:
+                    self.request.notices.append(
+                        "（本机待办暂时无法读取，这条回复没有参考你的待办。）" if is_chinese(message) else
+                        "(Your tasks could not be read just now, so this reply does not take them into account.)")
         if query is not None:
             active = self.calendar_context if query.follow_up else None
             self.request.calendar_context = active
             self.request.calendar = (query, self.calendar.reader, active.zone if active else self.calendar.zone, self.store,
-                                     self.mode.currentIndex() != 0)
+                                     claude)
         self.request.finished.connect(self.finish_request)
         self.status.setText("正在查询日历空档…" if query is not None else "正在等待 Claude…")
         for control in (self.mode, self.entry, self.send_button, self.clear_button):
@@ -1362,6 +1426,8 @@ class MainWindow(QMainWindow):
             return
         if request.calendar is not None:
             self.calendar_context = request.calendar_context
+            if request.openings_known and not request.error:
+                self.settle_proposal(request, None)
             self.remember(request.message, request.safe_calendar_reply)
             self.status.setText(request.error or "日历回答已准备好。")
             self.show_reply(request.message, request.reply)
@@ -1370,21 +1436,29 @@ class MainWindow(QMainWindow):
             outcome = apply_task_reply(
                 request.reply, request.message, self.store, datetime.now(self.calendar.zone).replace(tzinfo=None),
                 pending=request.pending, last_undo=self.last_undo, events=request.events,
+                after_lookup=bool(request.events),
             )
         except TaskError as error:
             self.status.setText(str(error))
             self.entry.setFocus()
             return
         self.status.setText("Claude 已回复。")
-        self.pending_action = outcome.proposal
-        if outcome.undone:
-            self.last_undo = None
-        elif outcome.undo is not None:
-            self.last_undo = outcome.undo
+        self.settle_proposal(request, outcome.proposal)
+        self.keep_undo(outcome)
         if outcome.changed:
             self.refresh_task_views()
-        self.remember(request.message, outcome.memory)
-        self.show_reply(request.message, outcome.reply)
+        notices = "".join("\n" + notice for notice in request.notices)
+        self.remember(request.message, outcome.memory + notices)
+        self.show_reply(request.message, replace(outcome.reply, reply=outcome.reply.reply + notices))
+
+    def settle_proposal(self, request: ClaudeRequest, proposal: Proposal | None) -> None:
+        """The request was answered: its old proposal is done with. One staged meanwhile (a screenshot) stays."""
+        if proposal is not None or self.pending_action is request.pending:
+            self.pending_action = proposal
+
+    def keep_undo(self, outcome: TaskOutcome) -> None:
+        if outcome.undone or outcome.undo is not None:
+            self.last_undo = outcome.undo
 
     def remember(self, user: str, assistant: str) -> None:
         self.claude_history.append((user[:3000], assistant[:3000]))

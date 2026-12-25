@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -115,6 +115,10 @@ class EventMask(NamedTuple):
     created_at: str
 
 
+# Runs inside the undo transaction; returns False when there was nothing left to take back.
+UndoStep = Callable[["TaskStore", sqlite3.Connection], bool]
+
+
 class TaskStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -186,13 +190,18 @@ class TaskStore:
     def list_tasks(self, *, status: str | None = None) -> list[Task]:
         """Return rows by ID; omit status for both open and completed tasks."""
         with self.transaction("读取") as db:
-            return [Task(*row[:5], bool(row[5]), *row[6:]) for row in db.execute(
-                "SELECT t.id, title, deadline, minutes, planned_day, m.task_id IS NOT NULL, "
-                "category, slot_start, slot_end, status, notes, completed_at "
-                "FROM tasks t LEFT JOIN mail_task_sources m ON m.task_id = t.id "
-                "WHERE (? IS NULL OR status = ?) ORDER BY t.id",
-                (status, status),
-            )]
+            return self.select_tasks(db, "WHERE (? IS NULL OR status = ?) ORDER BY t.id", (status, status))
+
+    @staticmethod
+    def select_tasks(db: sqlite3.Connection, condition: str, params: tuple[object, ...]) -> list[Task]:
+        return [Task(*row[:5], bool(row[5]), *row[6:]) for row in db.execute(
+            "SELECT t.id, title, deadline, minutes, planned_day, m.task_id IS NOT NULL, "
+            "category, slot_start, slot_end, status, notes, completed_at "
+            "FROM tasks t LEFT JOIN mail_task_sources m ON m.task_id = t.id " + condition, params)]
+
+    def find(self, task_id: int) -> Task | None:
+        with self.transaction("读取") as db:
+            return next(iter(self.select_tasks(db, "WHERE t.id = ?", (task_id,))), None)
 
     def add_mail_action(self, source: str, title: str, deadline: str, *, today: date) -> tuple[int, bool]:
         with self.transaction("保存") as db:
@@ -231,6 +240,7 @@ class TaskStore:
     def add(self, title: str, deadline: str, minutes: str, planned_day: str, *, today: date,
             category: str = "", start: str = "", end: str = "", notes: str = "") -> int:
         with self.transaction("保存") as db:
+            db.execute("BEGIN IMMEDIATE")
             return self.insert_task(db, title, deadline, minutes, planned_day, today=today,
                                     category=category, start=start, end=end, notes=notes)
 
@@ -242,13 +252,26 @@ class TaskStore:
             raise TaskError("请输入任务名称。")
         fields = self.fields(deadline, minutes, planned_day, today)
         category_name = self.canonical_category(db, clean_category(category))
-        task_id = db.execute(
-            "INSERT INTO tasks (title, deadline, minutes, planned_day, category, slot_start, slot_end, notes) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (title, *fields, category_name, *slot_values(fields[2], start, end), notes.strip() or None),
-        ).lastrowid
-        assert task_id is not None
+        slot = slot_values(fields[2], start, end)
+        task_id = self.next_id(db)
+        db.execute(
+            "INSERT INTO tasks (id, title, deadline, minutes, planned_day, category, slot_start, slot_end, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, title, *fields, category_name, *slot, notes.strip() or None))
         self.ensure_category(db, category_name)
+        return task_id
+
+    @staticmethod
+    def next_id(db: sqlite3.Connection) -> int:
+        """An ID no task ever had, so an old "#5" or an undo can never reach a newer task.
+
+        The highest ID handed out is kept in the database's user_version (part of the same transaction).
+        AUTOINCREMENT would need every existing user's table to be rebuilt.
+        """
+        last, = db.execute("PRAGMA user_version").fetchone()
+        highest, = db.execute("SELECT COALESCE(MAX(id), 0) FROM tasks").fetchone()
+        task_id = max(last, highest) + 1
+        db.execute(f"PRAGMA user_version = {task_id:d}")
         return task_id
 
     @staticmethod
@@ -328,28 +351,98 @@ class TaskStore:
     def delete(self, task_id: int) -> None:
         with self.transaction("删除") as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM mail_task_sources WHERE task_id = ?", (task_id,))
-            db.execute("DELETE FROM fired_reminders WHERE task_id = ?", (task_id,))
-            if db.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount != 1:
-                raise TaskError("这条待办已不存在。")
+            self.delete_row(db, task_id)
+
+    @staticmethod
+    def delete_row(db: sqlite3.Connection, task_id: int) -> None:
+        # Deleting the row must not free its ID, also for databases whose newest task predates next_id.
+        last, = db.execute("PRAGMA user_version").fetchone()
+        db.execute(f"PRAGMA user_version = {max(last, task_id):d}")
+        db.execute("DELETE FROM mail_task_sources WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM fired_reminders WHERE task_id = ?", (task_id,))
+        if db.execute("DELETE FROM tasks WHERE id = ?", (task_id,)).rowcount != 1:
+            raise TaskError("这条待办已不存在。")
 
     def restore(self, task: Task) -> None:
-        """Put a task row back exactly as captured, recreating it if it was deleted (used for undo)."""
+        """Put a task row back exactly as captured, recreating it if it was deleted."""
         with self.transaction("恢复") as db:
             db.execute("BEGIN IMMEDIATE")
-            values = (task.title, task.deadline, task.minutes, task.planned_day, task.category,
-                      task.start, task.end, task.status, task.notes, task.completed_at)
-            if db.execute("SELECT 1 FROM tasks WHERE id = ?", (task.id,)).fetchone():
-                db.execute(
-                    "UPDATE tasks SET title = ?, deadline = ?, minutes = ?, planned_day = ?, category = ?, "
-                    "slot_start = ?, slot_end = ?, status = ?, notes = ?, completed_at = ? WHERE id = ?",
-                    (*values, task.id))
-            else:
-                db.execute(
-                    "INSERT INTO tasks (title, deadline, minutes, planned_day, category, slot_start, slot_end, "
-                    "status, notes, completed_at, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (*values, task.id))
-            self.ensure_category(db, task.category)
+            self.write_row(db, task)
+
+    def write_row(self, db: sqlite3.Connection, task: Task) -> None:
+        values = (task.title, task.deadline, task.minutes, task.planned_day, task.category,
+                  task.start, task.end, task.status, task.notes, task.completed_at)
+        if db.execute("SELECT 1 FROM tasks WHERE id = ?", (task.id,)).fetchone():
+            db.execute(
+                "UPDATE tasks SET title = ?, deadline = ?, minutes = ?, planned_day = ?, category = ?, "
+                "slot_start = ?, slot_end = ?, status = ?, notes = ?, completed_at = ? WHERE id = ?",
+                (*values, task.id))
+        else:
+            db.execute(
+                "INSERT INTO tasks (title, deadline, minutes, planned_day, category, slot_start, slot_end, "
+                "status, notes, completed_at, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*values, task.id))
+        self.ensure_category(db, task.category)
+
+    def undo(self, steps: Sequence[UndoStep]) -> None:
+        """Take back one chat change, newest step first: everything or nothing.
+
+        A step refuses when its target no longer looks the way chat left it, so later manual work is never lost.
+        """
+        with self.transaction("撤销") as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any([step(self, db) for step in reversed(steps)]):
+                raise TaskError("要撤销的内容已经不存在，没有改动。")
+
+    def current(self, db: sqlite3.Connection, expected: Task) -> Task | None:
+        """The live row, or None if it is gone. Raises if anything changed since `expected` was captured."""
+        found = next(iter(self.select_tasks(db, "WHERE t.id = ?", (expected.id,))), None)
+        if found is not None and found != expected:
+            # The number, not the title: this text can reach the model, and the title may come from an email.
+            raise TaskError(f"#{expected.id} 之后又被改动过。为了不覆盖后来的修改，没有撤销。")
+        return found
+
+    def undo_add(self, db: sqlite3.Connection, created: Task) -> bool:
+        if self.current(db, created) is None:
+            return False
+        self.delete_row(db, created.id)
+        return True
+
+    def undo_edit(self, db: sqlite3.Connection, before: Task, after: Task) -> bool:
+        if self.current(db, after) is None:
+            return False
+        self.write_row(db, before)
+        return True
+
+    def undo_new_category(self, db: sqlite3.Connection, name: str) -> bool:
+        if db.execute("SELECT 1 FROM tasks WHERE category = ? COLLATE NOCASE", (name,)).fetchone():
+            raise TaskError(f"类别“{name}”里已经有待办，没有撤销。")
+        return db.execute("DELETE FROM categories WHERE name = ?", (name,)).rowcount == 1
+
+    def undo_rename_category(self, db: sqlite3.Connection, old: str, new: str) -> bool:
+        if db.execute("SELECT 1 FROM categories WHERE name = ?", (new,)).fetchone() is None:
+            return False
+        if old.casefold() != new.casefold() and db.execute(
+                "SELECT 1 FROM categories WHERE name = ?", (old,)).fetchone():
+            raise TaskError(f"类别“{old}”已经存在，没有撤销。")
+        db.execute("UPDATE categories SET name = ? WHERE name = ?", (old, new))
+        db.execute("UPDATE tasks SET category = ? WHERE category = ? COLLATE NOCASE", (old, new))
+        return True
+
+    def undo_delete_category(self, db: sqlite3.Connection, name: str, members: Sequence[int]) -> bool:
+        self.ensure_category(db, name)
+        for task_id in members:  # a task that was given another category since then keeps it
+            db.execute("UPDATE tasks SET category = ? WHERE id = ? AND category IS NULL", (name, task_id))
+        return True
+
+    @staticmethod
+    def undo_mask(db: sqlite3.Connection, key: str) -> bool:
+        return db.execute("DELETE FROM event_masks WHERE key = ?", (key,)).rowcount == 1
+
+    @staticmethod
+    def undo_unmask(db: sqlite3.Connection, mask: EventMask) -> bool:
+        return db.execute("INSERT OR IGNORE INTO event_masks (key, calendar, title, starts, ends, reason, created_at) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?)", tuple(mask)).rowcount == 1
 
     def dismissed_mail(self) -> set[str]:
         with self.transaction("读取") as db:

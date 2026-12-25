@@ -308,11 +308,17 @@ class WindowMaskTests(unittest.TestCase):
         shown = json.loads(calls[1]["task_context"])["calendar_events"]
         self.assertEqual([row["title"] for row in shown["days"][self.day.isoformat()]],
                          ["Numerical Analysis", "afternoon grind"])
+        self.assertEqual(window.claude_history[-1][0], "明天我没有课，帮我把课程表清理一下，我有其他安排")
+        self.assertNotIn("calendar_events", window.claude_history[-1][1])
+        # Event titles are written by other people, so a change decided after reading them waits for a yes.
+        self.assertEqual(window.store.event_mask_keys(), frozenset())
+        self.assertIsNotNone(window.pending_action)
+        self.assertIn("Numerical Analysis", window.history.toPlainText())
+        window.entry.setText("好")
+        window.send()
         self.assertEqual(window.store.event_mask_keys(), {event_key(klass)})
         self.assertIn("Google 日历没有改动", window.history.toPlainText())
         self.assertIsNotNone(window.last_undo)
-        self.assertEqual(window.claude_history[-1][0], "明天我没有课，帮我把课程表清理一下，我有其他安排")
-        self.assertNotIn("calendar_events", window.claude_history[-1][1])
 
     def test_lookup_without_a_calendar_tells_the_model_it_is_unavailable(self) -> None:
         window = self.window
